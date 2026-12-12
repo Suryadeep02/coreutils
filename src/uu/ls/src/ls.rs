@@ -792,9 +792,8 @@ pub struct PathData<'a> {
     // Result<MetaData> got from symlink_metadata() or metadata() based on config
     md: OnceCell<Option<Metadata>>,
     ft: OnceCell<Option<FileType>>,
-    // can be used to avoid reading the filetype. Can be also called d_type:
-    // https://www.gnu.org/software/libc/manual/html_node/Directory-Entries.html
-    de: RefCell<Option<DirEntry>>,
+    // Use the directory entry for metadata, or report its prefetched error on demand.
+    de: RefCell<Option<std::io::Result<DirEntry>>>,
     security_context: OnceCell<Box<str>>,
     // Name of the file - will be empty for . or ..
     display_name: PathDataDisplayName<'a>,
@@ -870,7 +869,7 @@ impl<'a> PathData<'a> {
         let ft: OnceCell<Option<FileType>> = OnceCell::new();
         let security_context: OnceCell<Box<str>> = OnceCell::new();
 
-        let de: RefCell<Option<DirEntry>> = if let Some(de) = dir_entry {
+        let de = if let Some(de) = dir_entry {
             if must_dereference && let Ok(md_pb) = p_buf.metadata() {
                 ft.get_or_init(|| Some(md_pb.file_type()));
                 md.get_or_init(|| Some(md_pb));
@@ -880,7 +879,7 @@ impl<'a> PathData<'a> {
                 ft.get_or_init(|| Some(ft_de));
             }
 
-            RefCell::new(Some(de))
+            RefCell::new(Some(Ok(de)))
         } else {
             RefCell::new(None)
         };
@@ -898,6 +897,16 @@ impl<'a> PathData<'a> {
         }
     }
 
+    fn prefetch_metadata(&mut self) {
+        if let Some(dir_entry) = self.de.get_mut().take() {
+            match dir_entry.and_then(|entry| entry.metadata()) {
+                Ok(metadata) => self.md = OnceCell::from(Some(metadata)),
+                // Keep diagnostics in the same order as the original consumers.
+                Err(error) => *self.de.get_mut() = Some(Err(error)),
+            }
+        }
+    }
+
     fn metadata(&self) -> Option<&Metadata> {
         self.md
             .get_or_init(|| {
@@ -907,7 +916,7 @@ impl<'a> PathData<'a> {
                 let md = if !self.must_dereference
                     && let Some(dir_entry) = RefCell::take(&self.de)
                 {
-                    dir_entry.metadata()
+                    dir_entry.and_then(|entry| entry.metadata())
                 } else {
                     get_metadata_with_deref_opt(self.path(), self.must_dereference)
                 };
@@ -1146,6 +1155,83 @@ impl LsOutput for TextOutput<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ColorMetadata {
+    files: bool,
+    directories: bool,
+}
+
+struct ListingOptions<'a> {
+    config: &'a Config,
+    color_metadata: ColorMetadata,
+    #[cfg(target_os = "linux")]
+    fuse_devices: OnceCell<FxHashSet<u64>>,
+}
+
+impl ListingOptions<'_> {
+    fn is_fuse_device(&self, device: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.fuse_devices
+                .get_or_init(|| {
+                    // statfs can ask the filesystem to compute usage, even when
+                    // only its type is needed.
+                    fs::read("/proc/self/mountinfo")
+                        .map_or_else(|_| FxHashSet::default(), |data| fuse_mount_devices(&data))
+                })
+                .contains(&device)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = device;
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fuse_mount_devices(mountinfo: &[u8]) -> FxHashSet<u64> {
+    mountinfo
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|&byte| byte == b' ').skip(2);
+            let device = fields.next()?;
+            let fs_type = fields.skip_while(|&field| field != b"-").nth(1)?;
+            if matches!(fs_type, b"fuse" | b"fuseblk" | b"virtiofs")
+                || fs_type.starts_with(b"fuse.")
+                || fs_type.starts_with(b"fuseblk.")
+            {
+                let (major, minor) = std::str::from_utf8(device).ok()?.split_once(':')?;
+                return Some(uucore::libc::makedev(
+                    major.parse().ok()?,
+                    minor.parse().ok()?,
+                ));
+            }
+            None
+        })
+        .collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn identifies_fuse_mount_devices() {
+    let mountinfo = b"\
+        33 24 0:40 / /fuse rw - fuse synthetic rw\n\
+        34 24 0:41 / /fuse-\xff rw shared:10 - fuse.sshfs remote rw\n\
+        35 24 0:42 / /blob rw - fuseblk blobfuse2 rw\n\
+        36 24 0:43 / /fuse-block rw - fuseblk.example synthetic rw\n\
+        37 24 0:44 / /virtio rw - virtiofs tag rw\n\
+        38 24 0:45 / /fusectl rw - fusectl none rw\n\
+        39 24 0:46 / /remote rw - nfs remote rw\n\
+        40 24 invalid / /bad rw - fuse unknown rw\n\
+        41 24 0:47 / /truncated rw -";
+    let expected = (40..=44).map(|minor| uucore::libc::makedev(0, minor));
+    assert_eq!(
+        fuse_mount_devices(mountinfo),
+        expected.collect::<FxHashSet<_>>()
+    );
+}
+
 /// Lists files and directories, sending structured output to a custom sink.
 ///
 /// This function provides programmatic access to ls functionality without
@@ -1177,6 +1263,21 @@ pub fn list_with_output<O: LsOutput>(
     config: &Config,
     output: &mut O,
 ) -> UResult<()> {
+    list_impl(locs, config, ColorMetadata::default(), output)
+}
+
+fn list_impl<O: LsOutput>(
+    locs: Vec<&Path>,
+    config: &Config,
+    color_metadata: ColorMetadata,
+    output: &mut O,
+) -> UResult<()> {
+    let options = ListingOptions {
+        config,
+        color_metadata,
+        #[cfg(target_os = "linux")]
+        fuse_devices: OnceCell::new(),
+    };
     let mut files = Vec::with_capacity(locs.len());
     let mut dirs = Vec::with_capacity(locs.len());
     let initial_locs_len = locs.len();
@@ -1262,7 +1363,7 @@ pub fn list_with_output<O: LsOutput>(
         enter_directory(
             path_data,
             read_dir,
-            config,
+            &options,
             id,
             &mut listed_ancestors,
             output,
@@ -1294,11 +1395,15 @@ fn dotdot_path(parent: &Path) -> PathBuf {
 fn collect_directory_entries<O: LsOutput>(
     entries: &mut Vec<PathData>,
     path_data: &PathData,
-    config: &Config,
+    options: &ListingOptions<'_>,
+    device: Option<u64>,
     output: &mut O,
     read_dir: &mut ReadDir,
 ) -> UResult<()> {
+    let config = options.config;
+    let color_metadata = options.color_metadata;
     entries.clear();
+    let mut fuse_directory = None;
 
     if config.files == Files::All {
         entries.push(PathData::new(
@@ -1337,14 +1442,27 @@ fn collect_directory_entries<O: LsOutput>(
             let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + file_name.len());
             path.push(dir);
             path.push(&file_name);
-            entries.push(PathData::new(
+            let mut entry = PathData::new(
                 path.into(),
                 Some(dir_entry),
                 Some(file_name.into()),
                 config,
                 false,
                 false,
-            ));
+            );
+            // A lookup between directory batches keeps adaptive FUSE READDIRPLUS active.
+            if (color_metadata.files || color_metadata.directories)
+                && fuse_directory != Some(false)
+                && !entry.must_dereference
+                && let Some(Some(file_type)) = entry.ft.get()
+                && ((color_metadata.files && file_type.is_file())
+                    || (color_metadata.directories && file_type.is_dir()))
+                && *fuse_directory
+                    .get_or_insert_with(|| device.is_some_and(|dev| options.is_fuse_device(dev)))
+            {
+                entry.prefetch_metadata();
+            }
+            entries.push(entry);
         }
     }
 
@@ -1402,7 +1520,7 @@ impl DirId {
 fn enter_directory<O: LsOutput>(
     path_data: &PathData,
     read_dir: ReadDir,
-    config: &Config,
+    options: &ListingOptions<'_>,
     id: Option<DirId>,
     listed_ancestors: &mut FxHashSet<DirId>,
     output: &mut O,
@@ -1421,6 +1539,16 @@ fn enter_directory<O: LsOutput>(
         Enter(StackEntry),
         Exit(DirId),
     }
+
+    let config = options.config;
+    #[cfg(target_os = "linux")]
+    let initial_device = path_data
+        .md
+        .get()
+        .and_then(Option::as_ref)
+        .map(MetadataExt::dev);
+    #[cfg(not(target_os = "linux"))]
+    let initial_device = None;
 
     let mut stack = Vec::new();
     let mut current = Some(StackItem::Enter(StackEntry {
@@ -1484,7 +1612,15 @@ fn enter_directory<O: LsOutput>(
             output.write_dir_header(&path_data, config, false)?;
         }
 
-        collect_directory_entries(entries, &path_data, config, output, &mut current_read_dir)?;
+        let device = entry.id.map(|id| id.0).or(initial_device);
+        collect_directory_entries(
+            entries,
+            &path_data,
+            options,
+            device,
+            output,
+            &mut current_read_dir,
+        )?;
         write_directory_entries(entries, config, output)?;
 
         if config.recursive {
@@ -1530,10 +1666,13 @@ fn enter_directory<O: LsOutput>(
 /// Lists files and directories with text output to stdout.
 ///
 /// This is the standard ls entry point that formats output as text.
-/// It uses [`list_with_output`] internally with a text formatter.
 pub fn list(locs: Vec<&Path>, config: &Config) -> UResult<()> {
     let mut output = TextOutput::new(config);
-    list_with_output(locs, config, &mut output)
+    let color_metadata = output.state.style_manager.as_ref().map_or_else(
+        ColorMetadata::default,
+        StyleManager::color_metadata_to_prefetch,
+    );
+    list_impl(locs, config, color_metadata, &mut output)
 }
 
 fn sort_entries(entries: &mut [PathData], config: &Config) {

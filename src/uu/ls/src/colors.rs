@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use super::PathData;
+use super::{ColorMetadata, PathData};
 use lscolors::{Indicator, LsColors, Style};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
@@ -291,6 +291,21 @@ impl<'a> StyleManager<'a> {
     pub(crate) fn has_indicator_style(&self, indicator: Indicator) -> bool {
         self.indicator_codes.contains_key(&indicator)
             || self.colors.has_explicit_style_for(indicator)
+    }
+
+    pub(crate) fn color_metadata_to_prefetch(&self) -> ColorMetadata {
+        // Capability and missing-file styles can bypass mode-based color selection.
+        #[cfg(target_os = "linux")]
+        if !self.colors.has_explicit_style_for(Indicator::Capabilities)
+            && !self.has_indicator_style(Indicator::MissingFile)
+        {
+            return ColorMetadata {
+                files: self.needs_file_metadata(),
+                directories: self.needs_dir_metadata(),
+            };
+        }
+
+        ColorMetadata::default()
     }
 
     pub(crate) fn apply_orphan_link_style(&mut self, name: OsString, wrap: bool) -> OsString {

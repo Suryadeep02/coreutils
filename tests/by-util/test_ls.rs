@@ -8591,6 +8591,65 @@ fn test_no_extra_stat_without_recursion() {
     assert_eq!(count, 1, "expected a single stat of the directory operand");
 }
 
+#[test]
+#[cfg(all(target_os = "linux", not(wasi_runner)))]
+fn test_color_keeps_metadata_lazy_on_non_fuse() {
+    use std::{path::Path, process::Command};
+
+    let scene = TestScenario::new(util_name!());
+    scene.fixtures.mkdir("color-dir");
+    let path = Path::new(&scene.fixtures.as_string()).join("color-dir");
+    if uucore::fsext::statfs(path.as_os_str())
+        .is_ok_and(|fs| fs.f_type == libc::FUSE_SUPER_MAGIC as _)
+    {
+        return; // This test needs a non-FUSE fixture directory.
+    }
+
+    // Long names make the listing span multiple getdents64 batches.
+    let prefix = format!("color-entry-{}-", "x".repeat(96));
+    for index in 0..1024 {
+        scene
+            .fixtures
+            .touch(format!("color-dir/{prefix}{index:04}"));
+    }
+
+    let Ok(output) = Command::new("strace")
+        .args(["-qq", "-y", "-s", "160", "-e", "trace=getdents64,%%stat"])
+        .arg(&scene.bin_path)
+        .arg(scene.util_name.as_str())
+        .args(["-1", "--color=always", "color-dir"])
+        .env("TERM", "xterm")
+        .env("LS_COLORS", "ex=32:ca=00")
+        .current_dir(scene.fixtures.as_string())
+        .output()
+    else {
+        return; // strace is optional, as in test_no_extra_stat_without_recursion.
+    };
+    let trace = String::from_utf8_lossy(&output.stderr);
+    if !trace.contains("getdents64(") && trace.contains("strace:") {
+        return; // ptrace may be restricted.
+    }
+    assert!(output.status.success());
+
+    let mut batches = trace.lines().enumerate().filter(|(_, line)| {
+        line.starts_with("getdents64(")
+            && line.contains("/color-dir>")
+            && line
+                .rsplit_once(" = ")
+                .is_some_and(|(_, count)| count.parse::<usize>().is_ok_and(|count| count > 0))
+    });
+    batches.next().expect("first getdents64 batch");
+    let (last_batch, _) = batches.last().expect("multiple getdents64 batches");
+    let first_stat = trace
+        .lines()
+        .position(|line| !line.starts_with("getdents64(") && line.contains(&prefix))
+        .expect("a metadata lookup for executable coloring");
+    assert!(
+        first_stat > last_batch,
+        "ls should look up color metadata after reading a non-FUSE directory"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn test_write_error() {
